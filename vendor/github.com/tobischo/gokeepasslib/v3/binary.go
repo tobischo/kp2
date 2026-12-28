@@ -105,14 +105,21 @@ func (bs *Binaries) Add(c []byte, options ...BinaryOption) *Binary {
 
 // GetContentBytes returns a bytes slice containing content of a binary
 func (b Binary) GetContentBytes() ([]byte, error) {
-	// Check for base64 content (KDBX 3.1), if it fail try with KDBX 4
-	decoded := make([]byte, base64.StdEncoding.DecodedLen(len(b.Content)))
-	n, err := base64.StdEncoding.Decode(decoded, b.Content)
-	if err != nil {
-		// KDBX 4 doesn't encode it
-		decoded = b.Content[:]
+	var decoded []byte
+	if b.isKDBX4 {
+		// KDBX 4 stores binaries unencoded. Content which happens to be valid
+		// base64 must not be decoded.
+		decoded = b.Content
 	} else {
-		decoded = decoded[:n]
+		// KDBX 3.1 stores binaries base64 encoded, the raw content is used if
+		// it is not valid base64
+		decoded = make([]byte, base64.StdEncoding.DecodedLen(len(b.Content)))
+		n, err := base64.StdEncoding.Decode(decoded, b.Content)
+		if err != nil {
+			decoded = b.Content
+		} else {
+			decoded = decoded[:n]
+		}
 	}
 
 	// KeePass never compresses the content of a stream protected binary and
@@ -166,16 +173,17 @@ func (wc writeCloser) Close() error {
 func (b *Binary) SetContent(c []byte) error {
 	buff := &bytes.Buffer{}
 
-	var writer io.WriteCloser
+	var encoder io.WriteCloser
 
 	if b.isKDBX4 {
-		writer = writeCloser{Writer: buff}
+		encoder = writeCloser{Writer: buff}
 	} else {
-		writer = base64.NewEncoder(base64.StdEncoding, buff)
+		encoder = base64.NewEncoder(base64.StdEncoding, buff)
 	}
 
+	writer := encoder
 	if b.Compressed.Bool && !b.isStreamProtected() {
-		writer = gzip.NewWriter(writer)
+		writer = gzip.NewWriter(encoder)
 	}
 	_, err := writer.Write(c)
 	if err != nil {
@@ -183,6 +191,14 @@ func (b *Binary) SetContent(c []byte) error {
 	}
 	if err := writer.Close(); err != nil {
 		return err
+	}
+	// Closing the gzip writer does not close the writer below it. The base64
+	// encoder only writes its last partial block on Close, so it has to be
+	// closed as well, or up to two bytes of the gzip trailer are lost.
+	if writer != encoder {
+		if err := encoder.Close(); err != nil {
+			return err
+		}
 	}
 	b.Content = buff.Bytes()
 
